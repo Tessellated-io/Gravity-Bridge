@@ -588,198 +588,105 @@ func TestConfirmBatchMetadataMissingRejected(t *testing.T) {
 	require.Contains(t, err.Error(), "not found")
 }
 
-// TestSendToCosmosClaimMetadataDriftRejected verifies that SendToCosmosClaim rejects a
-// cosmos-originated denom whose bank module metadata has drifted from the governance-approved
-// CosmosBridgeableTokens entry (the "SECURITY VIOLATION" branch in assertMetadataWhitelisted).
-// nolint: exhaustruct
-func TestSendToCosmosClaimMetadataDriftRejected(t *testing.T) {
-	input, ctx := SetupFiveValChain(t)
-	defer func() { input.Context.Logger().Info("Asserting invariants at test end"); input.AssertInvariants() }()
-
-	sv := msgServer{input.GravityKeeper}
-	gk := input.GravityKeeper
-
-	cosmosTokenDenom := "udriftclaim"
-	cosmosTokenContract := "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"
-	cosmosTokenContractAddr, err := types.NewEthAddress(cosmosTokenContract)
-	require.NoError(t, err)
-	require.NoError(t, gk.setCosmosOriginatedMapping(ctx, cosmosTokenDenom, *cosmosTokenContractAddr))
-
-	// Whitelist the denom with metadata that (for now) matches what's stored in the bank module
-	originalMeta := minMeta(cosmosTokenDenom)
-	input.BankKeeper.SetDenomMetaData(ctx, originalMeta)
-	gk.SetCosmosBridgeableToken(ctx, originalMeta)
-
-	// Fund the gravity module so a successful claim has supply to draw from.
-	sendCoins := sdk.NewCoins(sdk.NewInt64Coin(cosmosTokenDenom, 1000))
-	require.NoError(t, input.BankKeeper.MintCoins(ctx, types.ModuleName, sendCoins))
-
-	claim := &types.MsgSendToCosmosClaim{
-		EventNonce:     1,
-		EthBlockHeight: 1,
-		TokenContract:  cosmosTokenContract,
-		Amount:         sdkmath.NewInt(1),
-		EthereumSender: "0xd041c41EA1bf0F006ADBb6d2c9ef9D425dE5eaD7",
-		CosmosReceiver: AccAddrs[0].String(),
-		Orchestrator:   OrchAddrs[0].String(),
+func TestOracleClaimsRejectStateFailures(t *testing.T) {
+	const deposit = "deposit"
+	const healthy = "healthy"
+	const brokenMapping = "broken mapping"
+	for _, kind := range []string{deposit, "batch"} {
+		for _, state := range []string{healthy, "drift", "missing metadata", "unapproved", brokenMapping} {
+			t.Run(kind+"/"+state, func(t *testing.T) {
+				input, ctx := SetupFiveValChain(t)
+				keeper := input.GravityKeeper
+				server := msgServer{keeper}
+				metadata := minMeta("uobserved")
+				contract, err := types.NewEthAddress("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48")
+				require.NoError(t, err)
+				require.NoError(t, keeper.setCosmosOriginatedMapping(ctx, metadata.Base, *contract))
+				input.BankKeeper.SetDenomMetaData(ctx, metadata)
+				keeper.SetCosmosBridgeableToken(ctx, metadata)
+				require.NoError(t, input.BankKeeper.MintCoins(ctx, types.ModuleName, sdk.NewCoins(sdk.NewInt64Coin(metadata.Base, 1000))))
+				switch state {
+				case "drift":
+					metadata.Name = driftedMetaName
+					input.BankKeeper.SetDenomMetaData(ctx, metadata)
+				case "missing metadata":
+					deleteBankMetadata(ctx, input.BankStoreKey, metadata.Base)
+				case "unapproved":
+					keeper.DeleteCosmosBridgeableToken(ctx, metadata.Base)
+				case brokenMapping:
+					ctx.KVStore(keeper.storeKey).Delete(types.GetDenomToERC20Key(metadata.Base))
+				}
+				depositClaim := types.MsgSendToCosmosClaim{
+					EventNonce: 1, EthBlockHeight: 1, TokenContract: contract.GetAddress().Hex(),
+					Amount: sdkmath.NewInt(1), EthereumSender: EthAddrs[0].String(),
+					CosmosReceiver: AccAddrs[0].String(), Orchestrator: OrchAddrs[0].String(),
+				}
+				batchClaim := types.MsgBatchSendToEthClaim{
+					EventNonce: 1, EthBlockHeight: 1, BatchNonce: 1,
+					TokenContract: contract.GetAddress().Hex(), Orchestrator: OrchAddrs[0].String(),
+				}
+				var claim types.EthereumClaim = &depositClaim
+				if kind != deposit {
+					claim = &batchClaim
+					keeper.StoreBatch(ctx, types.InternalOutgoingTxBatch{
+						BatchNonce: 1, BatchTimeout: 100, TokenContract: *contract,
+						Transactions: []*types.InternalOutgoingTransferTx{}, CosmosBlockCreated: uint64(ctx.BlockHeight()),
+					})
+				}
+				for validator, orchestrator := range OrchAddrs {
+					if kind == deposit {
+						depositClaim.Orchestrator = orchestrator.String()
+						_, err = server.SendToCosmosClaim(ctx, &depositClaim)
+					} else {
+						batchClaim.Orchestrator = orchestrator.String()
+						_, err = server.BatchSendToEthClaim(ctx, &batchClaim)
+					}
+					if state == healthy {
+						require.NoError(t, err)
+						require.Equal(t, claim.GetEventNonce(), keeper.GetLastEventNonceByValidator(ctx, ValAddrs[validator]))
+					} else {
+						require.Error(t, err)
+						require.Zero(t, keeper.GetLastEventNonceByValidator(ctx, ValAddrs[validator]))
+					}
+				}
+				hash, err := claim.ClaimHash()
+				require.NoError(t, err)
+				attestation := keeper.GetAttestation(ctx, claim.GetEventNonce(), hash)
+				if state == healthy {
+					require.NotNil(t, attestation)
+					keeper.TryAttestation(ctx, attestation)
+					require.True(t, keeper.GetAttestation(ctx, claim.GetEventNonce(), hash).Observed)
+					require.Equal(t, claim.GetEventNonce(), keeper.GetLastObservedEventNonce(ctx))
+				} else {
+					require.Nil(t, attestation)
+					require.Empty(t, keeper.GetMostRecentAttestations(ctx, 10))
+					require.Zero(t, keeper.GetLastObservedEventNonce(ctx))
+				}
+				require.NoError(t, keeper.RequireBridgeActive(ctx))
+				expectedReceiver, expectedModule := int64(0), int64(1000)
+				if kind == deposit && state == healthy {
+					expectedModule--
+					expectedReceiver = 1
+				}
+				pool, err := input.DistKeeper.FeePool.Get(ctx)
+				require.NoError(t, err)
+				require.True(t, pool.CommunityPool.AmountOf(metadata.Base).IsZero())
+				require.Equal(t, sdk.NewInt64Coin(metadata.Base, expectedReceiver), input.BankKeeper.GetBalance(ctx, AccAddrs[0], metadata.Base))
+				require.Equal(t, sdk.NewInt64Coin(metadata.Base, expectedModule), input.BankKeeper.GetBalance(ctx, input.AccountKeeper.GetModuleAddress(types.ModuleName), metadata.Base))
+				require.Equal(t, sdk.NewInt64Coin(metadata.Base, 1000), input.BankKeeper.GetSupply(ctx, metadata.Base))
+				if kind != deposit {
+					if state != healthy {
+						require.NotNil(t, keeper.GetOutgoingTXBatch(ctx, *contract, batchClaim.BatchNonce))
+					} else {
+						require.Nil(t, keeper.GetOutgoingTXBatch(ctx, *contract, batchClaim.BatchNonce))
+					}
+				}
+			})
+		}
 	}
-
-	// Sanity check: SendToCosmosClaim passes the allowlist gate while the bank metadata still
-	// matches (this only records a vote/attestation, it does not execute the deposit).
-	_, err = sv.SendToCosmosClaim(ctx, claim)
-	require.NoError(t, err)
-
-	// Now mutate the bank module's metadata for the denom out from under the allowlist entry,
-	// simulating drift between the two sources of truth.
-	driftedMeta := originalMeta
-	driftedMeta.Name = driftedMetaName
-	input.BankKeeper.SetDenomMetaData(ctx, driftedMeta)
-
-	_, err = sv.SendToCosmosClaim(ctx, claim)
-	require.Error(t, err, "SendToCosmosClaim must reject a denom whose bank metadata has drifted from the allowlist entry")
-	require.Contains(t, err.Error(), "SECURITY VIOLATION")
-
-	// Restore bank metadata so the deferred invariant assertion does not fail
-	input.BankKeeper.SetDenomMetaData(ctx, originalMeta)
 }
 
-// TestSendToCosmosClaimMetadataMissingRejected verifies that SendToCosmosClaim rejects a
-// cosmos-originated denom that has a governance-approved CosmosBridgeableTokens entry but no
-// corresponding metadata in the bank module (the "bank metadata ... not found" branch in
-// assertMetadataWhitelisted).
-// The deferred invariant assertion is intentionally skipped: a missing bank metadata entry
-// for an allowlisted denom is itself flagged by the CosmosBridgeableTokens invariant, which
-// this test deliberately triggers in order to exercise assertMetadataWhitelisted directly.
-// nolint: exhaustruct
-func TestSendToCosmosClaimMetadataMissingRejected(t *testing.T) {
-	input, ctx := SetupFiveValChain(t)
-
-	sv := msgServer{input.GravityKeeper}
-	gk := input.GravityKeeper
-
-	cosmosTokenDenom := "umissingclaim"
-	cosmosTokenContract := "0x00112233445566778899AaBbCcDdEeFf00112233"
-	cosmosTokenContractAddr, err := types.NewEthAddress(cosmosTokenContract)
-	require.NoError(t, err)
-	require.NoError(t, gk.setCosmosOriginatedMapping(ctx, cosmosTokenDenom, *cosmosTokenContractAddr))
-
-	// Whitelist the denom in CosmosBridgeableTokens, but never set matching metadata in the
-	// bank module, simulating a bank metadata entry that has gone missing out from under the
-	// allowlist entry.
-	missingMeta := minMeta(cosmosTokenDenom)
-	gk.SetCosmosBridgeableToken(ctx, missingMeta)
-
-	_, found := input.BankKeeper.GetDenomMetaData(ctx, cosmosTokenDenom)
-	require.False(t, found, "test setup requires no bank metadata to exist for the denom")
-
-	_, err = sv.SendToCosmosClaim(ctx, &types.MsgSendToCosmosClaim{
-		EventNonce:     1,
-		EthBlockHeight: 1,
-		TokenContract:  cosmosTokenContract,
-		Amount:         sdkmath.NewInt(1),
-		EthereumSender: "0xd041c41EA1bf0F006ADBb6d2c9ef9D425dE5eaD7",
-		CosmosReceiver: AccAddrs[0].String(),
-		Orchestrator:   OrchAddrs[0].String(),
-	})
-	require.Error(t, err, "SendToCosmosClaim must reject a denom whose bank metadata is missing despite an existing allowlist entry")
-	require.Contains(t, err.Error(), "SECURITY VIOLATION")
-	require.Contains(t, err.Error(), "bank metadata")
-	require.Contains(t, err.Error(), "not found")
-}
-
-// TestBatchSendToEthClaimMetadataDriftRejected verifies that BatchSendToEthClaim rejects a
-// cosmos-originated denom whose bank module metadata has drifted from the governance-approved
-// CosmosBridgeableTokens entry (the "SECURITY VIOLATION" branch in assertMetadataWhitelisted).
-// nolint: exhaustruct
-func TestBatchSendToEthClaimMetadataDriftRejected(t *testing.T) {
-	input, ctx := SetupFiveValChain(t)
-	defer func() { input.Context.Logger().Info("Asserting invariants at test end"); input.AssertInvariants() }()
-
-	sv := msgServer{input.GravityKeeper}
-	gk := input.GravityKeeper
-
-	cosmosTokenDenom := "udriftpatch"
-	cosmosTokenContract := "0xB1b86991c6218b36c1d19D4a2e9Eb0cE3606eB99"
-	cosmosTokenContractAddr, err := types.NewEthAddress(cosmosTokenContract)
-	require.NoError(t, err)
-	require.NoError(t, gk.setCosmosOriginatedMapping(ctx, cosmosTokenDenom, *cosmosTokenContractAddr))
-
-	// Whitelist the denom with metadata that (for now) matches what's stored in the bank module
-	originalMeta := minMeta(cosmosTokenDenom)
-	input.BankKeeper.SetDenomMetaData(ctx, originalMeta)
-	gk.SetCosmosBridgeableToken(ctx, originalMeta)
-
-	claim := &types.MsgBatchSendToEthClaim{
-		EventNonce:     1,
-		EthBlockHeight: 1,
-		BatchNonce:     1,
-		TokenContract:  cosmosTokenContract,
-		Orchestrator:   OrchAddrs[0].String(),
-	}
-
-	// Sanity check: BatchSendToEthClaim passes the allowlist gate while the bank metadata still
-	// matches (this only records a vote/attestation since no batch with this nonce exists).
-	_, err = sv.BatchSendToEthClaim(ctx, claim)
-	require.NoError(t, err)
-
-	// Now mutate the bank module's metadata for the denom out from under the allowlist entry,
-	// simulating drift between the two sources of truth.
-	driftedMeta := originalMeta
-	driftedMeta.Name = driftedMetaName
-	input.BankKeeper.SetDenomMetaData(ctx, driftedMeta)
-
-	claim.EventNonce = 2
-	_, err = sv.BatchSendToEthClaim(ctx, claim)
-	require.Error(t, err, "BatchSendToEthClaim must reject a denom whose bank metadata has drifted from the allowlist entry")
-	require.Contains(t, err.Error(), "SECURITY VIOLATION")
-
-	// Restore bank metadata so the deferred invariant assertion does not fail
-	input.BankKeeper.SetDenomMetaData(ctx, originalMeta)
-}
-
-// TestBatchSendToEthClaimMetadataMissingRejected verifies that BatchSendToEthClaim rejects a
-// cosmos-originated denom that has a governance-approved CosmosBridgeableTokens entry but no
-// corresponding metadata in the bank module (the "bank metadata ... not found" branch in
-// assertMetadataWhitelisted).
-// The deferred invariant assertion is intentionally skipped: a missing bank metadata entry
-// for an allowlisted denom is itself flagged by the CosmosBridgeableTokens invariant, which
-// this test deliberately triggers in order to exercise assertMetadataWhitelisted directly.
-// nolint: exhaustruct
-func TestBatchSendToEthClaimMetadataMissingRejected(t *testing.T) {
-	input, ctx := SetupFiveValChain(t)
-
-	sv := msgServer{input.GravityKeeper}
-	gk := input.GravityKeeper
-
-	cosmosTokenDenom := "umissingpatch"
-	cosmosTokenContract := "0xC2c86991c6218b36c1d19D4a2e9Eb0cE3606eB77"
-	cosmosTokenContractAddr, err := types.NewEthAddress(cosmosTokenContract)
-	require.NoError(t, err)
-	require.NoError(t, gk.setCosmosOriginatedMapping(ctx, cosmosTokenDenom, *cosmosTokenContractAddr))
-
-	// Whitelist the denom in CosmosBridgeableTokens, but never set matching metadata in the
-	// bank module, simulating a bank metadata entry that has gone missing out from under the
-	// allowlist entry.
-	missingMeta := minMeta(cosmosTokenDenom)
-	gk.SetCosmosBridgeableToken(ctx, missingMeta)
-
-	_, found := input.BankKeeper.GetDenomMetaData(ctx, cosmosTokenDenom)
-	require.False(t, found, "test setup requires no bank metadata to exist for the denom")
-
-	_, err = sv.BatchSendToEthClaim(ctx, &types.MsgBatchSendToEthClaim{
-		EventNonce:     1,
-		EthBlockHeight: 1,
-		BatchNonce:     1,
-		TokenContract:  cosmosTokenContract,
-		Orchestrator:   OrchAddrs[0].String(),
-	})
-	require.Error(t, err, "BatchSendToEthClaim must reject a denom whose bank metadata is missing despite an existing allowlist entry")
-	require.Contains(t, err.Error(), "SECURITY VIOLATION")
-	require.Contains(t, err.Error(), "bank metadata")
-	require.Contains(t, err.Error(), "not found")
-}
-
-// TestERC20DeployedClaimMetadataDriftRejected verifies that ERC20DeployedClaim rejects a
+// TestERC20DeployedClaimMetadataDriftRejected verifies that deployment admission rejects a
 // cosmos-originated denom whose bank module metadata has drifted from the governance-approved
 // CosmosBridgeableTokens entry (the "SECURITY VIOLATION" branch in assertMetadataWhitelisted).
 // nolint: exhaustruct
@@ -792,9 +699,6 @@ func TestERC20DeployedClaimMetadataDriftRejected(t *testing.T) {
 
 	cosmosTokenDenom := "udrifterc20"
 	cosmosTokenContract := "0xD3d86991c6218b36c1d19D4a2e9Eb0cE3606eB55"
-	cosmosTokenContractAddr, err := types.NewEthAddress(cosmosTokenContract)
-	require.NoError(t, err)
-	require.NoError(t, gk.setCosmosOriginatedMapping(ctx, cosmosTokenDenom, *cosmosTokenContractAddr))
 
 	// Whitelist the denom with metadata that (for now) matches what's stored in the bank module
 	originalMeta := minMeta(cosmosTokenDenom)
@@ -812,9 +716,8 @@ func TestERC20DeployedClaimMetadataDriftRejected(t *testing.T) {
 		Orchestrator:   OrchAddrs[0].String(),
 	}
 
-	// Sanity check: ERC20DeployedClaim passes the allowlist gate while the bank metadata still
-	// matches (this only records a vote/attestation).
-	_, err = sv.ERC20DeployedClaim(ctx, claim)
+	// Record a vote while the bank metadata matches.
+	_, err := sv.ERC20DeployedClaim(ctx, claim)
 	require.NoError(t, err)
 
 	// Now mutate the bank module's metadata for the denom out from under the allowlist entry,
@@ -825,14 +728,19 @@ func TestERC20DeployedClaimMetadataDriftRejected(t *testing.T) {
 
 	claim.EventNonce = 2
 	_, err = sv.ERC20DeployedClaim(ctx, claim)
-	require.Error(t, err, "ERC20DeployedClaim must reject a denom whose bank metadata has drifted from the allowlist entry")
-	require.Contains(t, err.Error(), "SECURITY VIOLATION")
+	require.ErrorContains(t, err, "SECURITY VIOLATION")
+	require.Equal(t, uint64(1), gk.GetLastEventNonceByValidator(ctx, ValAddrs[0]))
+	hash, err := claim.ClaimHash()
+	require.NoError(t, err)
+	require.Nil(t, gk.GetAttestation(ctx, claim.EventNonce, hash))
+	require.Len(t, gk.GetMostRecentAttestations(ctx, 10), 1)
+	require.Zero(t, gk.GetLastObservedEventNonce(ctx))
 
 	// Restore bank metadata so the deferred invariant assertion does not fail
 	input.BankKeeper.SetDenomMetaData(ctx, originalMeta)
 }
 
-// TestERC20DeployedClaimMetadataMissingRejected verifies that ERC20DeployedClaim rejects a
+// TestERC20DeployedClaimMetadataMissingRejected verifies that deployment admission rejects a
 // cosmos-originated denom that has a governance-approved CosmosBridgeableTokens entry but no
 // corresponding metadata in the bank module (the "bank metadata ... not found" branch in
 // assertMetadataWhitelisted).
@@ -848,9 +756,6 @@ func TestERC20DeployedClaimMetadataMissingRejected(t *testing.T) {
 
 	cosmosTokenDenom := "umissingerc20"
 	cosmosTokenContract := "0xE4e86991c6218b36c1d19D4a2e9Eb0cE3606eB44"
-	cosmosTokenContractAddr, err := types.NewEthAddress(cosmosTokenContract)
-	require.NoError(t, err)
-	require.NoError(t, gk.setCosmosOriginatedMapping(ctx, cosmosTokenDenom, *cosmosTokenContractAddr))
 
 	// Whitelist the denom in CosmosBridgeableTokens, but never set matching metadata in the
 	// bank module, simulating a bank metadata entry that has gone missing out from under the
@@ -861,7 +766,7 @@ func TestERC20DeployedClaimMetadataMissingRejected(t *testing.T) {
 	_, found := input.BankKeeper.GetDenomMetaData(ctx, cosmosTokenDenom)
 	require.False(t, found, "test setup requires no bank metadata to exist for the denom")
 
-	_, err = sv.ERC20DeployedClaim(ctx, &types.MsgERC20DeployedClaim{
+	claim := &types.MsgERC20DeployedClaim{
 		EventNonce:     1,
 		EthBlockHeight: 1,
 		CosmosDenom:    cosmosTokenDenom,
@@ -870,11 +775,528 @@ func TestERC20DeployedClaimMetadataMissingRejected(t *testing.T) {
 		Symbol:         cosmosTokenDenom,
 		Decimals:       0,
 		Orchestrator:   OrchAddrs[0].String(),
-	})
-	require.Error(t, err, "ERC20DeployedClaim must reject a denom whose bank metadata is missing despite an existing allowlist entry")
+	}
+	_, err := sv.ERC20DeployedClaim(ctx, claim)
+	require.Error(t, err, "deployment admission must reject missing metadata before recording votes")
 	require.Contains(t, err.Error(), "SECURITY VIOLATION")
 	require.Contains(t, err.Error(), "bank metadata")
 	require.Contains(t, err.Error(), "not found")
+	require.Zero(t, gk.GetLastEventNonceByValidator(ctx, ValAddrs[0]))
+	require.Empty(t, gk.GetMostRecentAttestations(ctx, 10))
+	require.Zero(t, gk.GetLastObservedEventNonce(ctx))
+}
+
+func TestERC20DeployedClaimLateVote(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		prune bool
+	}{
+		{"retained", false},
+		{"pruned", true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			input, ctx := SetupFiveValChain(t)
+			defer input.AssertInvariants()
+			keeper := input.GravityKeeper
+			server := msgServer{keeper}
+			metadata := minMeta("ucatchup")
+			keeper.SetLastEventNonceByValidator(ctx, ValAddrs[4], 0)
+			input.BankKeeper.SetDenomMetaData(ctx, metadata)
+			keeper.SetCosmosBridgeableToken(ctx, metadata)
+			contract, err := types.NewEthAddress("0x1234567890123456789012345678901234567890")
+			require.NoError(t, err)
+			claim := types.MsgERC20DeployedClaim{
+				EventNonce: 1, EthBlockHeight: 1, CosmosDenom: metadata.Base,
+				TokenContract: contract.GetAddress().Hex(), Name: metadata.Name,
+				Symbol: metadata.Symbol, Decimals: 0, Orchestrator: OrchAddrs[0].String(),
+			}
+			hash, err := claim.ClaimHash()
+			require.NoError(t, err)
+
+			for _, orchestrator := range OrchAddrs[:4] {
+				claim.Orchestrator = orchestrator.String()
+				_, err = server.ERC20DeployedClaim(ctx, &claim)
+				require.NoError(t, err)
+			}
+			attestation := keeper.GetAttestation(ctx, claim.EventNonce, hash)
+			require.NotNil(t, attestation)
+			require.False(t, attestation.Observed)
+			keeper.TryAttestation(ctx, attestation)
+			require.True(t, keeper.GetAttestation(ctx, claim.EventNonce, hash).Observed)
+			denom, exists := keeper.getCosmosOriginatedDenomForERC20(ctx, *contract)
+			require.True(t, exists)
+			require.Equal(t, metadata.Base, denom)
+
+			claim.Orchestrator = OrchAddrs[4].String()
+			newDeployment := claim
+			newDeployment.EventNonce = 2
+			newDeployment.Orchestrator = OrchAddrs[0].String()
+			_, err = server.ERC20DeployedClaim(ctx, &newDeployment)
+			require.ErrorContains(t, err, "already exists for denom")
+			require.Equal(t, claim.EventNonce, keeper.GetLastEventNonceByValidator(ctx, ValAddrs[0]))
+			newHash, err := newDeployment.ClaimHash()
+			require.NoError(t, err)
+			require.Nil(t, keeper.GetAttestation(ctx, newDeployment.EventNonce, newHash))
+			require.Len(t, keeper.GetAttestation(ctx, claim.EventNonce, hash).Votes, 4)
+
+			metadata.Name = "Updated token"
+			input.BankKeeper.SetDenomMetaData(ctx, metadata)
+			keeper.SetCosmosBridgeableToken(ctx, metadata)
+			lastObservedNonce := claim.EventNonce
+			if test.prune {
+				lastObservedNonce = 1002
+				keeper.setLastObservedEventNonce(ctx, lastObservedNonce)
+				keeper.DeleteAttestation(ctx, *attestation)
+				require.Nil(t, keeper.GetAttestation(ctx, claim.EventNonce, hash))
+			}
+
+			_, err = server.ERC20DeployedClaim(ctx, &claim)
+			require.NoError(t, err)
+			require.Equal(t, claim.EventNonce, keeper.GetLastEventNonceByValidator(ctx, ValAddrs[4]))
+			attestation = keeper.GetAttestation(ctx, claim.EventNonce, hash)
+			require.NotNil(t, attestation)
+			if test.prune {
+				require.False(t, attestation.Observed)
+				require.Equal(t, []string{ValAddrs[4].String()}, attestation.Votes)
+			} else {
+				require.True(t, attestation.Observed)
+				require.Len(t, attestation.Votes, len(OrchAddrs))
+				require.Contains(t, attestation.Votes, ValAddrs[4].String())
+			}
+			_, err = server.ERC20DeployedClaim(ctx, &claim)
+			require.ErrorContains(t, err, "non contiguous event nonce")
+			require.Equal(t, attestation, keeper.GetAttestation(ctx, claim.EventNonce, hash))
+
+			_, err = server.BatchSendToEthClaim(ctx, &types.MsgBatchSendToEthClaim{
+				EventNonce: 2, EthBlockHeight: 2, BatchNonce: 1,
+				TokenContract: claim.TokenContract, Orchestrator: claim.Orchestrator,
+			})
+			require.NoError(t, err)
+			require.Equal(t, uint64(2), keeper.GetLastEventNonceByValidator(ctx, ValAddrs[4]))
+			require.Equal(t, lastObservedNonce, keeper.GetLastObservedEventNonce(ctx))
+			mappedContract, exists := keeper.getCosmosOriginatedERC20ForDenom(ctx, metadata.Base)
+			require.True(t, exists)
+			require.Equal(t, contract, mappedContract)
+			denom, exists = keeper.getCosmosOriginatedDenomForERC20(ctx, *contract)
+			require.True(t, exists)
+			require.Equal(t, metadata.Base, denom)
+		})
+	}
+}
+
+func TestERC20DeployedClaimProposedMappingValidation(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		wantError string
+	}{
+		{"approved", ""},
+		{"unapproved", "CosmosBridgeableTokens whitelist"},
+		{"gravity denom", "collides with an eth-originated gravity denom"},
+		{"gravity2 denom", "collides with an eth-originated gravity2 denom"},
+		{"embedded address", "contains an embedded Ethereum address"},
+		{"remapped", "remapped eth-originated set"},
+		{"duplicate denom", "already exists for denom"},
+		{"duplicate ERC20", "already mapped to denom"},
+		{"name mismatch", "does not match denom name"},
+		{"symbol mismatch", "does not match denom symbol"},
+		{"decimals mismatch", "does not match denom decimals"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			input, ctx := SetupFiveValChain(t)
+			keeper := input.GravityKeeper
+			server := msgServer{keeper}
+			metadata := minMeta("uproposed")
+			input.BankKeeper.SetDenomMetaData(ctx, metadata)
+			keeper.SetCosmosBridgeableToken(ctx, metadata)
+			contract, err := types.NewEthAddress("0xD3d86991c6218b36c1d19D4a2e9Eb0cE3606eB55")
+			require.NoError(t, err)
+			claim := types.MsgERC20DeployedClaim{
+				EventNonce: 1, EthBlockHeight: 1, CosmosDenom: metadata.Base,
+				TokenContract: contract.GetAddress().Hex(), Name: metadata.Name,
+				Symbol: metadata.Symbol, Decimals: 0, Orchestrator: OrchAddrs[0].String(),
+			}
+
+			switch test.name {
+			case "unapproved":
+				keeper.DeleteCosmosBridgeableToken(ctx, metadata.Base)
+			case "gravity denom":
+				claim.CosmosDenom = types.GravityDenom(*contract)
+			case "gravity2 denom":
+				claim.CosmosDenom = types.Gravity2Denom(*contract)
+			case "embedded address":
+				claim.CosmosDenom = "foo" + contract.GetAddress().Hex()
+			case "remapped":
+				keeper.SetRemappedERC20(ctx, *contract)
+			case "duplicate denom":
+				otherContract, err := types.NewEthAddress("0x429881672B9AE42b8EbA0E26cD9C73711b891Ca5")
+				require.NoError(t, err)
+				require.NoError(t, keeper.setCosmosOriginatedMapping(ctx, metadata.Base, *otherContract))
+			case "duplicate ERC20":
+				otherMetadata := minMeta("uother")
+				input.BankKeeper.SetDenomMetaData(ctx, otherMetadata)
+				keeper.SetCosmosBridgeableToken(ctx, otherMetadata)
+				require.NoError(t, keeper.setCosmosOriginatedMapping(ctx, otherMetadata.Base, *contract))
+			case "name mismatch":
+				claim.Name += "different"
+			case "symbol mismatch":
+				claim.Symbol += "different"
+			case "decimals mismatch":
+				claim.Decimals = 1
+			}
+
+			require.NoError(t, claim.ValidateBasic())
+			existingContract, hadContract := keeper.getCosmosOriginatedERC20ForDenom(ctx, claim.CosmosDenom)
+			existingDenom, hadDenom := keeper.getCosmosOriginatedDenomForERC20(ctx, *contract)
+			if test.wantError != "" {
+				executionCtx, _ := ctx.CacheContext()
+				var attestation types.Attestation
+				require.ErrorContains(t, keeper.AttestationHandler.Handle(executionCtx, attestation, &claim), test.wantError)
+			}
+
+			hash, err := claim.ClaimHash()
+			require.NoError(t, err)
+			for validator, orchestrator := range OrchAddrs[:4] {
+				claim.Orchestrator = orchestrator.String()
+				_, err = server.ERC20DeployedClaim(ctx, &claim)
+				if test.wantError != "" {
+					require.ErrorContains(t, err, test.wantError)
+					require.Zero(t, keeper.GetLastEventNonceByValidator(ctx, ValAddrs[validator]))
+				} else {
+					require.NoError(t, err)
+					require.Equal(t, claim.EventNonce, keeper.GetLastEventNonceByValidator(ctx, ValAddrs[validator]))
+				}
+			}
+			attestation := keeper.GetAttestation(ctx, claim.EventNonce, hash)
+			if test.wantError != "" {
+				require.Nil(t, attestation)
+				require.Empty(t, keeper.GetMostRecentAttestations(ctx, 10))
+				require.Zero(t, keeper.GetLastObservedEventNonce(ctx))
+			} else {
+				require.NotNil(t, attestation)
+				require.False(t, attestation.Observed)
+				keeper.TryAttestation(ctx, attestation)
+				require.True(t, keeper.GetAttestation(ctx, claim.EventNonce, hash).Observed)
+				require.Equal(t, claim.EventNonce, keeper.GetLastObservedEventNonce(ctx))
+			}
+			mappedContract, hasContract := keeper.getCosmosOriginatedERC20ForDenom(ctx, claim.CosmosDenom)
+			mappedDenom, hasDenom := keeper.getCosmosOriginatedDenomForERC20(ctx, *contract)
+			if test.wantError != "" {
+				require.Equal(t, hadContract, hasContract)
+				require.Equal(t, existingContract, mappedContract)
+				require.Equal(t, hadDenom, hasDenom)
+				require.Equal(t, existingDenom, mappedDenom)
+			} else {
+				require.True(t, hasContract)
+				require.Equal(t, contract, mappedContract)
+				require.True(t, hasDenom)
+				require.Equal(t, metadata.Base, mappedDenom)
+			}
+			require.NoError(t, keeper.RequireBridgeActive(ctx))
+		})
+	}
+}
+
+func TestERC20DeployedNoopProgressesOracle(t *testing.T) {
+	input, ctx := SetupFiveValChain(t)
+	defer input.AssertInvariants()
+	keeper := input.GravityKeeper
+	server := msgServer{keeper}
+	contract, err := types.NewEthAddress(testTokenContract)
+	require.NoError(t, err)
+	claim := types.MsgERC20DeployedClaim{
+		EventNonce: 1, EthBlockHeight: 1, CosmosDenom: types.GravityDenom(*contract),
+		TokenContract: contract.GetAddress().Hex(), Name: "", Symbol: "", Decimals: 0,
+		Orchestrator: OrchAddrs[0].String(),
+	}
+	require.NoError(t, claim.ValidateBasic())
+	require.NoError(t, types.ValidateClaimFieldLengths(&claim))
+	var emptyAttestation types.Attestation
+	executionCtx, _ := ctx.CacheContext()
+	require.NoError(t, keeper.AttestationHandler.Handle(executionCtx, emptyAttestation, &claim))
+	require.Empty(t, executionCtx.EventManager().Events())
+	_, hasMapping := keeper.getCosmosOriginatedDenomForERC20(executionCtx, *contract)
+	require.False(t, hasMapping)
+	_, hasMapping = keeper.getCosmosOriginatedERC20ForDenom(executionCtx, claim.CosmosDenom)
+	require.False(t, hasMapping)
+
+	for _, orchestrator := range OrchAddrs[:4] {
+		claim.Orchestrator = orchestrator.String()
+		_, err = server.ERC20DeployedClaim(ctx, &claim)
+		require.NoError(t, err)
+	}
+	hash, err := claim.ClaimHash()
+	require.NoError(t, err)
+	attestation := keeper.GetAttestation(ctx, claim.EventNonce, hash)
+	require.NotNil(t, attestation)
+	require.False(t, attestation.Observed)
+	keeper.TryAttestation(ctx, attestation)
+	require.True(t, keeper.GetAttestation(ctx, claim.EventNonce, hash).Observed)
+	require.Equal(t, claim.EventNonce, keeper.GetLastObservedEventNonce(ctx))
+	_, hasMapping = keeper.getCosmosOriginatedDenomForERC20(ctx, *contract)
+	require.False(t, hasMapping)
+	_, hasMapping = keeper.getCosmosOriginatedERC20ForDenom(ctx, claim.CosmosDenom)
+	require.False(t, hasMapping)
+	require.True(t, input.BankKeeper.GetSupply(ctx, claim.CosmosDenom).IsZero())
+	_, hasMetadata := input.BankKeeper.GetDenomMetaData(ctx, claim.CosmosDenom)
+	require.False(t, hasMetadata)
+
+	claim.Orchestrator = OrchAddrs[4].String()
+	_, err = server.ERC20DeployedClaim(ctx, &claim)
+	require.NoError(t, err)
+	require.Len(t, keeper.GetAttestation(ctx, claim.EventNonce, hash).Votes, len(OrchAddrs))
+	_, err = server.ERC20DeployedClaim(ctx, &claim)
+	require.ErrorContains(t, err, "non contiguous event nonce")
+
+	deposit := types.MsgSendToCosmosClaim{
+		EventNonce: 2, EthBlockHeight: 2, TokenContract: claim.TokenContract,
+		Amount: sdkmath.NewInt(7), EthereumSender: EthAddrs[0].String(),
+		CosmosReceiver: AccAddrs[0].String(), Orchestrator: OrchAddrs[0].String(),
+	}
+	for validator, orchestrator := range OrchAddrs {
+		deposit.Orchestrator = orchestrator.String()
+		_, err = server.SendToCosmosClaim(ctx, &deposit)
+		require.NoError(t, err)
+		require.Equal(t, deposit.EventNonce, keeper.GetLastEventNonceByValidator(ctx, ValAddrs[validator]))
+	}
+	depositHash, err := deposit.ClaimHash()
+	require.NoError(t, err)
+	keeper.TryAttestation(ctx, keeper.GetAttestation(ctx, deposit.EventNonce, depositHash))
+	require.Equal(t, deposit.EventNonce, keeper.GetLastObservedEventNonce(ctx))
+	require.Equal(t, sdk.NewCoin(claim.CosmosDenom, deposit.Amount), input.BankKeeper.GetBalance(ctx, AccAddrs[0], claim.CosmosDenom))
+	require.NoError(t, keeper.RequireBridgeActive(ctx))
+}
+
+func TestERC20DeployedNoopPreservesExistingAsset(t *testing.T) {
+	for _, remapped := range []bool{false, true} {
+		t.Run(fmt.Sprintf("remapped=%t", remapped), func(t *testing.T) {
+			input, ctx := SetupFiveValChain(t)
+			defer input.AssertInvariants()
+			keeper := input.GravityKeeper
+			server := msgServer{keeper}
+			contract, err := types.NewEthAddress(testTokenContract)
+			require.NoError(t, err)
+			denom := "unoop"
+			if remapped {
+				keeper.SetRemappedERC20(ctx, *contract)
+				denom = types.Gravity2Denom(*contract)
+			} else {
+				metadata := minMeta(denom)
+				input.BankKeeper.SetDenomMetaData(ctx, metadata)
+				keeper.SetCosmosBridgeableToken(ctx, metadata)
+				require.NoError(t, keeper.setCosmosOriginatedMapping(ctx, denom, *contract))
+			}
+			balance := sdk.NewInt64Coin(denom, 17)
+			require.NoError(t, input.BankKeeper.MintCoins(ctx, types.ModuleName, sdk.NewCoins(balance)))
+			require.NoError(t, input.BankKeeper.SendCoinsFromModuleToAccount(ctx, types.ModuleName, AccAddrs[0], sdk.NewCoins(balance)))
+			originBefore, err := keeper.ClassifyERC20(ctx, *contract)
+			require.NoError(t, err)
+			metadataBefore, hadMetadata := input.BankKeeper.GetDenomMetaData(ctx, denom)
+			claim := types.MsgERC20DeployedClaim{
+				EventNonce: 1, EthBlockHeight: 1, CosmosDenom: types.GravityDenom(*contract),
+				TokenContract: contract.GetAddress().Hex(), Name: "", Symbol: "", Decimals: 0,
+				Orchestrator: OrchAddrs[0].String(),
+			}
+			for _, orchestrator := range OrchAddrs {
+				claim.Orchestrator = orchestrator.String()
+				_, err = server.ERC20DeployedClaim(ctx, &claim)
+				require.NoError(t, err)
+			}
+			hash, err := claim.ClaimHash()
+			require.NoError(t, err)
+			keeper.TryAttestation(ctx, keeper.GetAttestation(ctx, claim.EventNonce, hash))
+			require.True(t, keeper.GetAttestation(ctx, claim.EventNonce, hash).Observed)
+			originAfter, err := keeper.ClassifyERC20(ctx, *contract)
+			require.NoError(t, err)
+			require.Equal(t, originBefore, originAfter)
+			metadataAfter, hasMetadata := input.BankKeeper.GetDenomMetaData(ctx, denom)
+			require.Equal(t, hadMetadata, hasMetadata)
+			require.Equal(t, metadataBefore, metadataAfter)
+			require.Equal(t, balance, input.BankKeeper.GetBalance(ctx, AccAddrs[0], denom))
+			require.Equal(t, balance, input.BankKeeper.GetSupply(ctx, denom))
+			require.Empty(t, input.BankKeeper.GetAllBalances(ctx, input.AccountKeeper.GetModuleAddress(types.ModuleName)))
+			require.NoError(t, keeper.RequireBridgeActive(ctx))
+		})
+	}
+}
+
+func TestERC20DeployedNoopNearMissesRejected(t *testing.T) {
+	for _, field := range []string{
+		"name", "symbol", "decimals", "denom", "other contract denom", "gravity2 denom",
+		"lowercase denom", "lowercase contract", "invalid contract", "separator", "oversized name",
+	} {
+		t.Run(field, func(t *testing.T) {
+			input, ctx := SetupFiveValChain(t)
+			defer input.AssertInvariants()
+			keeper := input.GravityKeeper
+			server := msgServer{keeper}
+			contract, err := types.NewEthAddress(testTokenContract)
+			require.NoError(t, err)
+			claim := types.MsgERC20DeployedClaim{
+				EventNonce: 1, EthBlockHeight: 1, CosmosDenom: types.GravityDenom(*contract),
+				TokenContract: contract.GetAddress().Hex(), Name: "", Symbol: "", Decimals: 0,
+				Orchestrator: OrchAddrs[0].String(),
+			}
+			switch field {
+			case "name":
+				claim.Name = "Token"
+			case "symbol":
+				claim.Symbol = "TOKEN"
+			case "decimals":
+				claim.Decimals = 1
+			case "denom":
+				claim.CosmosDenom = ""
+			case "other contract denom":
+				claim.CosmosDenom = "gravity" + EthAddrs[0].Hex()
+			case "gravity2 denom":
+				claim.CosmosDenom = types.Gravity2Denom(*contract)
+			case "lowercase denom":
+				claim.CosmosDenom = strings.ToLower(claim.CosmosDenom)
+			case "lowercase contract":
+				claim.TokenContract = strings.ToLower(claim.TokenContract)
+			case "invalid contract":
+				claim.TokenContract = "invalid"
+			case "separator":
+				claim.Name = types.AttestationSeparator
+			case "oversized name":
+				claim.Name = strings.Repeat("x", types.MaxTokenNameLength+1)
+			}
+			_, err = server.ERC20DeployedClaim(ctx, &claim)
+			require.Error(t, err)
+			var attestation types.Attestation
+			require.Error(t, keeper.AttestationHandler.Handle(ctx, attestation, &claim))
+			require.Empty(t, keeper.GetMostRecentAttestations(ctx, 10))
+			require.Zero(t, keeper.GetLastEventNonceByValidator(ctx, ValAddrs[0]))
+			require.Zero(t, keeper.GetLastObservedEventNonce(ctx))
+		})
+	}
+}
+
+func TestERC20DeployedNoopAdmissionGates(t *testing.T) {
+	for _, state := range []string{"paused", "unauthorized", "noncontiguous", "unapproved", "drift", "broken mapping", "voucher metadata"} {
+		t.Run(state, func(t *testing.T) {
+			input, ctx := SetupFiveValChain(t)
+			keeper := input.GravityKeeper
+			server := msgServer{keeper}
+			contract, err := types.NewEthAddress(testTokenContract)
+			require.NoError(t, err)
+			claim := types.MsgERC20DeployedClaim{
+				EventNonce: 1, EthBlockHeight: 1, CosmosDenom: types.GravityDenom(*contract),
+				TokenContract: contract.GetAddress().Hex(), Name: "", Symbol: "", Decimals: 0,
+				Orchestrator: OrchAddrs[0].String(),
+			}
+			metadata := minMeta("unoop")
+			switch state {
+			case "paused":
+				keeper.PauseBridge(ctx, "test")
+			case "unauthorized":
+				claim.Orchestrator = AccAddrs[0].String()
+			case "noncontiguous":
+				claim.EventNonce = 2
+			case "unapproved", "drift", "broken mapping":
+				require.NoError(t, keeper.setCosmosOriginatedMapping(ctx, metadata.Base, *contract))
+				input.BankKeeper.SetDenomMetaData(ctx, metadata)
+				keeper.SetCosmosBridgeableToken(ctx, metadata)
+				switch state {
+				case "unapproved":
+					keeper.DeleteCosmosBridgeableToken(ctx, metadata.Base)
+				case "drift":
+					metadata.Name = driftedMetaName
+					input.BankKeeper.SetDenomMetaData(ctx, metadata)
+				default:
+					ctx.KVStore(keeper.storeKey).Delete(types.GetDenomToERC20Key(metadata.Base))
+				}
+			case "voucher metadata":
+				input.BankKeeper.SetDenomMetaData(ctx, minMeta(claim.CosmosDenom))
+			}
+			require.True(t, isERC20DeployedNoop(claim, *contract))
+			_, err = server.ERC20DeployedClaim(ctx, &claim)
+			require.Error(t, err)
+			require.Empty(t, keeper.GetMostRecentAttestations(ctx, 10))
+			for _, validator := range ValAddrs {
+				require.Zero(t, keeper.GetLastEventNonceByValidator(ctx, validator))
+			}
+			require.Zero(t, keeper.GetLastObservedEventNonce(ctx))
+		})
+	}
+}
+
+func TestERC20DeployedClaimForgedFirstVoteRejected(t *testing.T) {
+	input, ctx := SetupFiveValChain(t)
+	defer input.AssertInvariants()
+	keeper := input.GravityKeeper
+	server := msgServer{keeper}
+	metadata := minMeta("uquorum")
+	input.BankKeeper.SetDenomMetaData(ctx, metadata)
+	keeper.SetCosmosBridgeableToken(ctx, metadata)
+	deployedContract, err := types.NewEthAddress("0xD3d86991c6218b36c1d19D4a2e9Eb0cE3606eB55")
+	require.NoError(t, err)
+	nativeContract, err := types.NewEthAddress("0x1234567890123456789012345678901234567890")
+	require.NoError(t, err)
+	nativeCoin := sdk.NewInt64Coin(types.GravityDenom(*nativeContract), 100)
+	require.NoError(t, input.BankKeeper.MintCoins(ctx, types.ModuleName, sdk.NewCoins(nativeCoin)))
+	require.NoError(t, input.BankKeeper.SendCoinsFromModuleToAccount(ctx, types.ModuleName, AccAddrs[0], sdk.NewCoins(nativeCoin)))
+	honest := types.MsgERC20DeployedClaim{
+		EventNonce: 1, EthBlockHeight: 1, CosmosDenom: metadata.Base,
+		TokenContract: deployedContract.GetAddress().Hex(), Name: metadata.Name,
+		Symbol: metadata.Symbol, Decimals: 0, Orchestrator: OrchAddrs[1].String(),
+	}
+	forged := honest
+	forged.Orchestrator = OrchAddrs[0].String()
+	forged.CosmosDenom = "uforged"
+	forged.TokenContract = nativeContract.GetAddress().Hex()
+	require.NoError(t, honest.ValidateBasic())
+	require.NoError(t, forged.ValidateBasic())
+	honestHash, err := honest.ClaimHash()
+	require.NoError(t, err)
+	forgedHash, err := forged.ClaimHash()
+	require.NoError(t, err)
+	require.NotEqual(t, honestHash, forgedHash)
+	_, err = server.ERC20DeployedClaim(ctx, &forged)
+	require.ErrorContains(t, err, "CosmosBridgeableTokens whitelist")
+	require.Nil(t, keeper.GetAttestation(ctx, honest.EventNonce, honestHash))
+	require.Nil(t, keeper.GetAttestation(ctx, forged.EventNonce, forgedHash))
+	require.Empty(t, keeper.GetMostRecentAttestations(ctx, 10))
+	for _, validator := range ValAddrs {
+		require.Zero(t, keeper.GetLastEventNonceByValidator(ctx, validator))
+	}
+	require.Zero(t, keeper.GetLastObservedEventNonce(ctx))
+
+	for _, orchestrator := range OrchAddrs {
+		honest.Orchestrator = orchestrator.String()
+		_, err = server.ERC20DeployedClaim(ctx, &honest)
+		require.NoError(t, err)
+	}
+	honestAttestation := keeper.GetAttestation(ctx, honest.EventNonce, honestHash)
+	require.NotNil(t, honestAttestation)
+	require.Len(t, honestAttestation.Votes, len(OrchAddrs))
+	keeper.TryAttestation(ctx, honestAttestation)
+	require.True(t, keeper.GetAttestation(ctx, honest.EventNonce, honestHash).Observed)
+	require.Nil(t, keeper.GetAttestation(ctx, forged.EventNonce, forgedHash))
+	mappedContract, exists := keeper.getCosmosOriginatedERC20ForDenom(ctx, metadata.Base)
+	require.True(t, exists)
+	require.Equal(t, deployedContract, mappedContract)
+	_, exists = keeper.getCosmosOriginatedERC20ForDenom(ctx, forged.CosmosDenom)
+	require.False(t, exists)
+	_, exists = keeper.getCosmosOriginatedDenomForERC20(ctx, *nativeContract)
+	require.False(t, exists)
+	require.Equal(t, nativeCoin, input.BankKeeper.GetBalance(ctx, AccAddrs[0], nativeCoin.Denom))
+
+	deposit := types.MsgSendToCosmosClaim{
+		EventNonce: 2, EthBlockHeight: 2, TokenContract: nativeContract.GetAddress().Hex(),
+		Amount: sdkmath.NewInt(7), EthereumSender: EthAddrs[0].String(),
+		CosmosReceiver: AccAddrs[0].String(), Orchestrator: OrchAddrs[0].String(),
+	}
+	for _, orchestrator := range OrchAddrs {
+		deposit.Orchestrator = orchestrator.String()
+		_, err = server.SendToCosmosClaim(ctx, &deposit)
+		require.NoError(t, err)
+	}
+	depositHash, err := deposit.ClaimHash()
+	require.NoError(t, err)
+	keeper.TryAttestation(ctx, keeper.GetAttestation(ctx, deposit.EventNonce, depositHash))
+	require.Equal(t, deposit.EventNonce, keeper.GetLastObservedEventNonce(ctx))
+	require.Equal(t, nativeCoin.AddAmount(deposit.Amount), input.BankKeeper.GetBalance(ctx, AccAddrs[0], nativeCoin.Denom))
+	require.NoError(t, keeper.RequireBridgeActive(ctx))
 }
 
 // TestRequestBatchCosmosBridgeableTokensAllowlist verifies that RequestBatch enforces the

@@ -29,13 +29,79 @@ pub const MSG_ERC20_DEPLOYED_CLAIM_TYPE_URL: &str = "/gravity.v1.MsgERC20Deploye
 pub const MSG_LOGIC_CALL_EXECUTED_CLAIM_TYPE_URL: &str = "/gravity.v1.MsgLogicCallExecutedClaim";
 pub const MSG_VALSET_UPDATED_CLAIM_TYPE_URL: &str = "/gravity.v1.MsgValsetUpdatedClaim";
 
-/// Used to limit the length of variable length user provided inputs like
-/// ERC20 names and deposit destination strings
-const ONE_MEGABYTE: usize = 1000usize.pow(3);
-
 /// Maximum byte length the Cosmos module accepts for a cosmos denom
 /// (mirrors MaxDenomLength in module/x/gravity/types/denom_validation.go)
 const MAX_COSMOS_DENOM_LEN: usize = 256;
+
+/// Maximum byte length the Cosmos module accepts for an ERC20 name
+/// (mirrors MaxTokenNameLength in module/x/gravity/types/claim_limits.go)
+const MAX_TOKEN_NAME_LEN: usize = 256;
+
+/// Maximum byte length the Cosmos module accepts for an ERC20 symbol
+/// (mirrors MaxTokenSymbolLength in module/x/gravity/types/claim_limits.go)
+const MAX_TOKEN_SYMBOL_LEN: usize = 64;
+
+/// Maximum byte length accepted for a SendToCosmos destination. No bech32 address comes
+/// close to this; an oversized destination is undeliverable and goes to the community pool.
+const MAX_COSMOS_RECEIVER_LEN: usize = 256;
+
+/// Reserved string separating fields in the ClaimHash preimage, which claim fields must
+/// never contain or they could forge a field boundary
+/// (mirrors AttestationSeparator in module/x/gravity/types/denom_validation.go)
+const ATTESTATION_SEPARATOR: &str = "G\u{0304}\u{0310}\u{030f}\u{030d}\u{0304}\u{0313}\u{0303}\u{0308}\u{030e}\u{0322}\u{0308}\u{030e}\u{0322}\u{0300}\u{0308}\u{030e}\u{0322}\u{0301}\u{0352}\u{0357}\u{0320}\u{0300}\u{0357}\u{0340}\u{0309}\u{0321}\u{0357}\u{0330}\u{0350}\u{0308}\u{0301}";
+
+/// Rejects a claim string field which exceeds the bound the Cosmos module applies or which
+/// embeds the ClaimHash field separator, so the orchestrator never attests to a claim the
+/// chain would refuse.
+fn validate_claim_field(value: &str, field: &str, max_len: usize) -> Result<(), GravityError> {
+    if value.len() > max_len {
+        warn!("Deployed ERC20 {field} exceeds the maximum length, will not be adopted");
+        return Err(GravityError::InvalidEventLogError(format!(
+            "{field} exceeds maximum length of {max_len}"
+        )));
+    }
+    if value.contains(ATTESTATION_SEPARATOR) {
+        warn!("Deployed ERC20 {field} contains the attestation separator, will not be adopted");
+        return Err(GravityError::InvalidEventLogError(format!(
+            "{field} contains the reserved attestation separator"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_cosmos_denom(denom: &str) -> Result<(), GravityError> {
+    validate_claim_field(denom, "denom", MAX_COSMOS_DENOM_LEN)?;
+    if denom.is_empty() || !denom.is_ascii() || denom.contains('\\') {
+        return Err(GravityError::InvalidEventLogError(
+            "denom is empty, non-ASCII, or contains a backslash".to_string(),
+        ));
+    }
+    let valid = if let Some(hash) = denom.strip_prefix("ibc/") {
+        hash.len() == 64
+            && hash
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'A'..=b'F').contains(&byte))
+    } else if denom.starts_with("gravity") {
+        let prefix = if denom.starts_with("gravity2") {
+            "gravity2"
+        } else {
+            "gravity"
+        };
+        denom[prefix.len()..]
+            .parse::<EthAddress>()
+            .map(|address| denom == format!("{prefix}{address}"))
+            .unwrap_or(false)
+    } else {
+        !denom.contains('/')
+    };
+    if !valid {
+        return Err(GravityError::InvalidEventLogError(
+            "denom does not satisfy the Cosmos strict denom rules".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// A type of event which must be sent to Gravity by Orchestrators in a claim, parsed from the
 /// ethereum logs
 pub trait EthereumEvent
@@ -158,7 +224,7 @@ impl ValsetUpdatedEvent {
                 "Powers array len overflow, probably incorrect parsing".to_string(),
             ));
         }
-        let len_powers: usize = len_eth_addresses.to_string().parse().unwrap();
+        let len_powers: usize = len_powers.to_string().parse().unwrap();
         if len_powers != len_eth_addresses {
             return Err(GravityError::InvalidEventLogError(
                 "Array len mismatch, probably incorrect parsing".to_string(),
@@ -511,8 +577,10 @@ impl SendToCosmosEvent {
         // whitespace can not be a valid part of a bech32 address, so we can safely trim it
         let dest = dest.unwrap().trim().to_string();
 
-        if dest.len() > ONE_MEGABYTE {
-            warn!("Event nonce {event_nonce} sends tokens to a destination that exceeds the length limit, these funds will be allocated to the community pool");
+        // Anything the chain's validateClaimTextField would refuse has to be emptied here, or
+        // the claim becomes unsubmittable for every validator and the oracle stalls.
+        if dest.len() > MAX_COSMOS_RECEIVER_LEN || dest.contains(ATTESTATION_SEPARATOR) {
+            warn!("Event nonce {event_nonce} sends tokens to a destination the chain will not accept, these funds will be allocated to the community pool");
             Ok(SendToCosmosEventData {
                 destination: String::new(),
                 event_nonce,
@@ -711,6 +779,13 @@ impl Erc20DeployedEvent {
         let denom_len: usize = denom_len.to_string().parse().unwrap();
         let index_start = 6 * 32;
         let index_end = index_start + denom_len;
+
+        if data.len() < index_end {
+            return Err(GravityError::InvalidEventLogError(
+                "Erc20DeployedEvent dynamic data too short".to_string(),
+            ));
+        }
+
         let denom = String::from_utf8(data[index_start..index_end].to_vec());
         trace!("Denom {denom:?}");
         if denom.is_err() {
@@ -720,32 +795,7 @@ impl Erc20DeployedEvent {
             ));
         }
         let denom = denom.unwrap();
-        if denom.is_empty() {
-            warn!("Deployed ERC20 has empty cosmos_denom, will not be adopted");
-            return Err(GravityError::InvalidEventLogError(
-                "denom is empty".to_string(),
-            ));
-        }
-        if denom.len() > MAX_COSMOS_DENOM_LEN {
-            warn!(
-                "Deployed ERC20 has cosmos_denom exceeding the maximum length, will not be adopted"
-            );
-            return Err(GravityError::InvalidEventLogError(
-                "denom exceeds maximum length".to_string(),
-            ));
-        }
-        if !denom.is_ascii() {
-            warn!("Deployed ERC20 has non-ASCII cosmos_denom, will not be adopted");
-            return Err(GravityError::InvalidEventLogError(
-                "denom has non-ASCII characters".to_string(),
-            ));
-        }
-        if denom.len() > ONE_MEGABYTE {
-            warn!("Deployed ERC20 is too large! will not be adopted");
-            return Err(GravityError::InvalidEventLogError(
-                "denom exceeds maximum size".to_string(),
-            ));
-        }
+        validate_cosmos_denom(&denom)?;
 
         // beyond this point we are parsing strings placed
         // after a variable length string and we will need to compute offsets
@@ -788,19 +838,7 @@ impl Erc20DeployedEvent {
         }
         trace!("ERC20 Name {erc20_name:?}");
         let erc20_name = erc20_name.unwrap();
-        if erc20_name.len() > ONE_MEGABYTE {
-            warn!("Deployed ERC20 is too large! will not be adopted");
-            return Err(GravityError::InvalidEventLogError(
-                "ERC20 Name exceeds maximum size".to_string(),
-            ));
-        }
-        trace!("ERC20 Name {erc20_name:?}");
-        if erc20_name.len() > ONE_MEGABYTE {
-            warn!("Deployed ERC20 is too large! will not be adopted");
-            return Err(GravityError::InvalidEventLogError(
-                "ERC20 Name exceeds maximum size".to_string(),
-            ));
-        }
+        validate_claim_field(&erc20_name, "name", MAX_TOKEN_NAME_LEN)?;
 
         let index_start = index_end.div_ceil(32) * 32;
         let index_end = index_start + 32;
@@ -837,14 +875,7 @@ impl Erc20DeployedEvent {
             ));
         }
         let symbol = symbol.unwrap();
-        if symbol.len() > ONE_MEGABYTE {
-            warn!("Deployed ERC20 is too large! will not be adopted");
-            // we must return a dummy event in order to finish processing
-            // otherwise we halt the oracle
-            return Err(GravityError::InvalidEventLogError(
-                "ERC20 Symbol exceeds maximum size".to_string(),
-            ));
-        }
+        validate_claim_field(&symbol, "symbol", MAX_TOKEN_SYMBOL_LEN)?;
 
         Ok(Erc20DeployedEventData {
             cosmos_denom: denom,
@@ -918,9 +949,9 @@ impl EthereumEvent for Erc20DeployedEvent {
                     }
                     let event_nonce: u64 = nonce.to_string().parse().unwrap();
                     // Use the token contract address as a structurally valid denom so the
-                    // claim passes ValidateBasic. The attestation handler will reject it
-                    // gracefully (no governance-approved metadata for this denom) and still
-                    // mark the event as observed, advancing the oracle nonce.
+                    // claim passes ValidateBasic. The Ethereum-originated format ensures that
+                    // mapping validation rejects adoption, even if metadata were approved.
+                    // Observation still advances the oracle nonce.
                     let fallback_denom = format!("gravity{erc20}");
                     Ok(Erc20DeployedEvent {
                         cosmos_denom: fallback_denom,
@@ -1062,6 +1093,7 @@ fn _debug_print_data(input: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clarity::abi::{encode_call, AbiToken};
     use clarity::utils::hex_str_to_bytes;
     use rand::distributions::Distribution;
     use rand::distributions::Uniform;
@@ -1070,6 +1102,85 @@ mod tests {
     use rand::Rng;
     use std::time::Duration;
     use std::time::Instant;
+    use web30::types::Data;
+
+    #[test]
+    fn test_erc20_deployed_strict_denoms() {
+        let contract: EthAddress = "0x2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599"
+            .parse()
+            .unwrap();
+        let canonical = format!("gravity{contract}");
+        let canonical_remapped = format!("gravity2{contract}");
+        let ibc = format!("ibc/{}", "A1".repeat(32));
+        let cases = [
+            ("uatom".to_string(), true),
+            ("x".repeat(MAX_COSMOS_DENOM_LEN), true),
+            (canonical.clone(), true),
+            (canonical_remapped.clone(), true),
+            (ibc.clone(), true),
+            (String::new(), false),
+            ("x".repeat(MAX_COSMOS_DENOM_LEN + 1), false),
+            (ATTESTATION_SEPARATOR.to_string(), false),
+            ("foo\\bar".to_string(), false),
+            ("foo/bar".to_string(), false),
+            ("gravityjunk".to_string(), false),
+            ("gravity2".to_string(), false),
+            ("gravity0x123".to_string(), false),
+            ("ibc/bad".to_string(), false),
+            (format!("ibc/{}", "G".repeat(64)), false),
+            (ibc.to_lowercase(), false),
+            (canonical.to_lowercase(), false),
+            (canonical_remapped.to_lowercase(), false),
+        ];
+        for (denom, valid) in cases {
+            assert_eq!(validate_cosmos_denom(&denom).is_ok(), valid, "{denom}");
+            let encoded = encode_call(
+                "event(string,string,string,uint8,uint256)",
+                &[
+                    if denom.is_empty() {
+                        AbiToken::Dynamic(vec![])
+                    } else {
+                        AbiToken::String(denom.clone())
+                    },
+                    AbiToken::String("Token".to_string()),
+                    AbiToken::String("TKN".to_string()),
+                    6u8.into(),
+                    7u8.into(),
+                ],
+            )
+            .unwrap();
+            let mut topic = vec![0; 12];
+            topic.extend_from_slice(contract.as_bytes());
+            let log = Log {
+                removed: Some(false),
+                log_index: None,
+                transaction_index: None,
+                transaction_hash: None,
+                block_hash: None,
+                block_number: Some(42u8.into()),
+                address: contract,
+                data: Data(encoded[4..].to_vec()),
+                topics: vec![Data(vec![0; 32]), Data(topic)],
+                type_: None,
+            };
+            let event = Erc20DeployedEvent::from_log(&log).unwrap();
+            assert_eq!(event.event_nonce, 7);
+            assert_eq!(event.block_height, 42u8.into());
+            assert_eq!(event.erc20_address, contract);
+            if valid {
+                assert_eq!(event.cosmos_denom, denom);
+                assert_eq!(event.name, "Token");
+                assert_eq!(event.symbol, "TKN");
+                assert_eq!(event.decimals, 6);
+            } else {
+                assert_eq!(event.cosmos_denom, canonical);
+                assert!(validate_cosmos_denom(&event.cosmos_denom).is_ok());
+                assert!(event.name.is_empty());
+                assert!(event.symbol.is_empty());
+                assert_eq!(event.decimals, 0);
+            }
+        }
+    }
 
     /// Five minutes fuzzing by default
     const FUZZ_TIME: Duration = Duration::from_secs(30);
